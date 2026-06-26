@@ -25,8 +25,14 @@ struct
 
   fun modifyTVar tv f = writeTVar tv (f (readTVar tv))
 
+  fun modifyTVar' tv f =
+    let val v = f (readTVar tv) in v; writeTVar tv v end
+
   fun swap tv x =
     let val old = readTVar tv in writeTVar tv x; old end
+
+  fun stateTVar tv f =
+    let val (b, a') = f (readTVar tv) in writeTVar tv a'; b end
 
   fun atomically f =
     let
@@ -48,6 +54,20 @@ struct
         ; raise e )
     end
 
+  fun atomicallyOpt f =
+    SOME (atomically f) handle Retry => NONE
+
+  fun runOrRetry limit f =
+    let
+      fun loop n =
+        if n <= 0 then NONE
+        else case atomicallyOpt f of
+                 SOME r => SOME r
+               | NONE => loop (n - 1)
+    in
+      loop limit
+    end
+
   (* Try f1 as its own transaction; if it asks to Retry, roll it back fully and
      run f2.  Because each alternative is wrapped in `atomically`, a partial
      write in f1 never leaks into f2. *)
@@ -59,9 +79,15 @@ struct
   fun retry () = raise Retry
   fun check b = if b then () else retry ()
 
-  fun transfer (from, to, amt) =
+  exception Invariant
+
+  (* Validate `inv` at commit time. The body and the check run in one
+     transaction, so a failed invariant rolls back the body's writes too. *)
+  fun always inv body =
     atomically (fn () =>
-      let val bal = readTVar from
-      in if bal < amt then raise Retry
-         else (writeTVar from (bal - amt); writeTVar to (readTVar to + amt)) end)
+      let val r = body ()
+      in if inv () then r else raise Invariant end)
+
+  fun invariant pred tv body =
+    always (fn () => pred (readTVar tv)) body
 end

@@ -8,6 +8,10 @@ Provides transactional variables (`tvar`) and `atomically` blocks with genuine
 write it performed is undone via an undo log. Inspired by Haskell's STM, but
 without concurrency — see the limitations.
 
+> **Breaking change:** the `transfer` helper has been removed from the public
+> API. It was a banking-specific example, not a primitive. Inline it at the call
+> site with `atomically` + `readTVar`/`writeTVar` (see the example below).
+
 ## API sketch
 
 ```sml
@@ -15,9 +19,14 @@ without concurrency — see the limitations.
 val acc1 : int Stm.tvar = Stm.newTVar 1000
 val acc2 : int Stm.tvar = Stm.newTVar  500
 
-(* Atomic transfer — either both updates happen or neither *)
+(* Atomic transfer — either both updates happen or neither.
+   (transfer is no longer built in; inline it like this.) *)
 val () = Stm.atomically (fn () =>
-  Stm.transfer (acc1, acc2, 200))
+  let val bal = Stm.readTVar acc1
+  in if bal < 200 then raise Stm.Retry
+     else (Stm.writeTVar acc1 (bal - 200);
+           Stm.writeTVar acc2 (Stm.readTVar acc2 + 200))
+  end)
 
 (* Read outside a transaction (snapshot) *)
 val bal = Stm.readTVar acc1   (* 800 *)
@@ -35,6 +44,20 @@ val ok = Stm.orElse
 (* read-modify-write helpers *)
 val () = Stm.atomically (fn () => Stm.modifyTVar acc1 (fn n => n + 1))
 val prev = Stm.atomically (fn () => Stm.swap acc2 0)   (* set 0, return old *)
+
+(* stateTVar: read, transform, write back the new state, return a result *)
+val popped = Stm.atomically (fn () =>
+  Stm.stateTVar acc1 (fn n => (n, n - 1)))   (* returns old, decrements *)
+
+(* atomicallyOpt: NONE instead of a Retry exception *)
+val r = Stm.atomicallyOpt (fn () => (Stm.check false; 1))   (* NONE *)
+
+(* runOrRetry: re-run up to N times until it stops retrying *)
+val r2 = Stm.runOrRetry 5 (fn () => (Stm.check (cond ()); compute ()))
+
+(* commit-time invariant: roll back and raise Stm.Invariant if violated *)
+val () = Stm.invariant (fn n => n >= 0) acc1 (fn () =>
+  Stm.modifyTVar acc1 (fn n => n - 50))
 ```
 
 ## Semantics
@@ -42,6 +65,9 @@ val prev = Stm.atomically (fn () => Stm.swap acc2 0)   (* set 0, return old *)
 - `atomically f` runs `f`; on success its writes commit. If `f` raises **any**
   exception (including `Retry`), all tvar writes made inside the transaction are
   rolled back to their pre-transaction values and the exception propagates.
+- `atomicallyOpt f` is `atomically f` but returns `NONE` on `Retry` (other
+  exceptions still propagate after rollback). `runOrRetry n f` re-runs `f` as a
+  fresh transaction up to `n` times, stopping at the first non-retrying run.
 - `atomically` does **not** block or automatically re-run. It is not an
   "optimistic-commit-and-validate" loop and there is no wait-for-change: a
   `Retry` simply rolls back and re-raises, leaving the caller to decide.
@@ -50,8 +76,14 @@ val prev = Stm.atomically (fn () => Stm.swap acc2 0)   (* set 0, return old *)
 - `retry ()` raises `Retry`; `check b` is `if b then () else retry ()`. Together
   they drive the `orElse` fallback: a failing `check` in the first branch rolls
   that branch back and runs the second.
-- `modifyTVar tv f` is a transactional read-modify-write; `swap tv x` sets `x`
-  and returns the previous value. Both participate in rollback.
+- `modifyTVar tv f` is a transactional read-modify-write; `modifyTVar'` forces
+  the new value first; `swap tv x` sets `x` and returns the previous value;
+  `stateTVar tv f` applies `f`, writes the new state, and returns a result. All
+  participate in rollback.
+- `always inv body` / `invariant pred tv body` run `body` and then check the
+  invariant **once at commit**; a violation rolls the whole transaction back and
+  raises `Invariant`. This is a commit-time assertion, *not* the continuously
+  revalidated `always` of a concurrent STM (there are no interleavings here).
 - **Nested transactions**: an inner `atomically` that commits hands its undo
   entries to the enclosing transaction, so if the *outer* transaction later
   aborts, the inner writes are rolled back too.
@@ -66,9 +98,8 @@ val prev = Stm.atomically (fn () => Stm.swap acc2 0)   (* set 0, return old *)
   deliberately absent; this is honest rollback, not an optimistic-commit loop.
 - **No automatic retry/blocking.** `Retry` does not suspend and wake on a tvar
   change; it aborts the transaction (and, inside `orElse`, selects the
-  fallback). Build any wait-and-retry loop yourself.
-- No `always` combinator from the original STM paper (`check`/`retry` are
-  provided).
+  fallback). Use `runOrRetry` or build any wait-and-retry loop yourself.
+- **`always`/`invariant` are commit-time only**, not continuous revalidation.
 
 ## Installing with smlpkg
 
@@ -99,10 +130,12 @@ sml.pkg
 Makefile
 lib/github.com/sjqtentacles/sml-stm/
   stm.sig     STM signature
-  stm.sml     tvar + atomically + orElse + retry/check + transfer
+  stm.sml     tvar + atomically/atomicallyOpt/runOrRetry + orElse + retry/check
+              + modify/swap/stateTVar + always/invariant
   stm.mlb
 test/
-  test.sml    transfer, retry, modify/swap, check/orElse, rollback tests
+  test.sml    transfer (inlined), retry, modify/swap/stateTVar, check/orElse,
+              atomicallyOpt/runOrRetry, invariant, rollback tests
 ```
 
 ## License
