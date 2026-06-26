@@ -46,5 +46,50 @@ struct
                   ( S.atomically (fn () => S.writeTVar z 11)   (* inner commits *)
                   ; raise S.Retry )))                          (* outer aborts  *)
     val () = checkInt "inner write undone by outer rollback" (0, S.readTVar z)
+
+    val () = section "modifyTVar and swap"
+    val m = S.newTVar 10
+    val () = (S.atomically (fn () => S.modifyTVar m (fn n => n + 5)); ())
+    val () = checkInt "modifyTVar applies function" (15, S.readTVar m)
+    val old = S.atomically (fn () => S.swap m 99)
+    val () = checkInt "swap returns old value" (15, old)
+    val () = checkInt "swap installs new value" (99, S.readTVar m)
+    val () = checkRaises "modifyTVar rolls back on later exception"
+               (fn () => S.atomically (fn () =>
+                  (S.modifyTVar m (fn _ => 1); raise S.Retry)))
+    val () = checkInt "m unchanged after rolled-back modify" (99, S.readTVar m)
+
+    val () = section "check / retry drive orElse"
+    val flag = S.newTVar false
+    val w = S.newTVar 0
+    val r2 = S.orElse
+               (fn () => (S.writeTVar w 1; S.check (S.readTVar flag); 100))  (* check false -> retry *)
+               (fn () => (S.writeTVar w 2; 200))                            (* fallback *)
+    val () = checkInt "orElse takes fallback when check false" (200, r2)
+    val () = checkInt "w reflects fallback only" (2, S.readTVar w)
+    val () = (S.writeTVar flag true; ())
+    val r3 = S.orElse
+               (fn () => (S.check (S.readTVar flag); 100))   (* check true -> proceed *)
+               (fn () => 200)
+    val () = checkInt "orElse takes first branch when check true" (100, r3)
+    val () = checkRaises "bare retry outside orElse propagates"
+               (fn () => S.atomically (fn () => S.retry ()))
+
+    val () = section "any exception (not just Retry) rolls back all writes"
+    val p = S.newTVar 1
+    val q = S.newTVar 2
+    val () = checkRaises "tx raising Fail rolls back"
+               (fn () => S.atomically (fn () =>
+                  (S.writeTVar p 10; S.writeTVar q 20; raise Fail "boom")))
+    val () = checkInt "p restored after Fail" (1, S.readTVar p)
+    val () = checkInt "q restored after Fail" (2, S.readTVar q)
+
+    val () = section "nested: inner failure does not abort outer"
+    val k = S.newTVar 0
+    val () = (S.atomically (fn () =>
+                ( (S.atomically (fn () => (S.writeTVar k 5; raise S.Retry))
+                     handle S.Retry => ())   (* inner aborts, caught here *)
+                ; S.writeTVar k 7 )); ())     (* outer commits k := 7 *)
+    val () = checkInt "outer commit after inner abort" (7, S.readTVar k)
   in Harness.run () end
 end

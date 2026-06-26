@@ -8,9 +8,11 @@ struct
      transaction's first write to it.  Entries are pushed most-recent-first, so
      replaying them in order ends on the oldest snapshot = the original value.
 
-     This is a single-threaded, optimistic STM: there is no concurrency here,
-     but `atomically` gives genuine all-or-nothing semantics — if the body
-     raises (including Retry) every write it performed is rolled back. *)
+     This is a SINGLE-THREADED STM: there is no concurrency here, but
+     `atomically` gives genuine all-or-nothing semantics — if the body raises
+     (including Retry) every write it performed is rolled back. There is no
+     version/read-set validation because, with no other thread mutating tvars
+     mid-transaction, it could never observe a conflict. *)
   val txLog : (unit -> unit) list ref option ref = ref NONE
 
   fun newTVar x = ref x
@@ -20,6 +22,11 @@ struct
           NONE => ()
         | SOME log => let val old = !tv in log := (fn () => tv := old) :: !log end
     ; tv := x )
+
+  fun modifyTVar tv f = writeTVar tv (f (readTVar tv))
+
+  fun swap tv x =
+    let val old = readTVar tv in writeTVar tv x; old end
 
   fun atomically f =
     let
@@ -46,6 +53,11 @@ struct
      write in f1 never leaks into f2. *)
   fun orElse f1 f2 =
     atomically f1 handle Retry => atomically f2
+
+  (* `retry` aborts the current alternative; `atomically` rolls its writes back
+     and `orElse` catches the `Retry` to run the fallback. *)
+  fun retry () = raise Retry
+  fun check b = if b then () else retry ()
 
   fun transfer (from, to, amt) =
     atomically (fn () =>

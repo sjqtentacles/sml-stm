@@ -26,6 +26,15 @@ val bal = Stm.readTVar acc1   (* 800 *)
 val result = Stm.orElse
   (fn () => if Stm.readTVar acc1 < 0 then raise Stm.Retry else "ok")
   (fn () => "fallback")
+
+(* check b is `if b then () else retry ()` — drives the orElse fallback *)
+val ok = Stm.orElse
+  (fn () => (Stm.check (Stm.readTVar acc1 >= 1000); "rich"))
+  (fn () => "poor")
+
+(* read-modify-write helpers *)
+val () = Stm.atomically (fn () => Stm.modifyTVar acc1 (fn n => n + 1))
+val prev = Stm.atomically (fn () => Stm.swap acc2 0)   (* set 0, return old *)
 ```
 
 ## Semantics
@@ -38,18 +47,28 @@ val result = Stm.orElse
   `Retry` simply rolls back and re-raises, leaving the caller to decide.
 - `orElse t1 t2` runs `t1` as its own transaction; if `t1` raises `Retry` it is
   rolled back fully (so none of its writes leak) and `t2` is run.
+- `retry ()` raises `Retry`; `check b` is `if b then () else retry ()`. Together
+  they drive the `orElse` fallback: a failing `check` in the first branch rolls
+  that branch back and runs the second.
+- `modifyTVar tv f` is a transactional read-modify-write; `swap tv x` sets `x`
+  and returns the previous value. Both participate in rollback.
 - **Nested transactions**: an inner `atomically` that commits hands its undo
   entries to the enclosing transaction, so if the *outer* transaction later
   aborts, the inner writes are rolled back too.
 
-## Known limitations
+## Scope and limitations
 
 - **Single-threaded, no concurrency.** This is not thread-safe and provides no
   parallelism or contention handling — it gives transactional *rollback*
   semantics for sequential code, not multi-threaded isolation.
+- **No read-set / version validation.** With no other thread mutating tvars
+  mid-transaction, optimistic conflict detection would never fire, so it is
+  deliberately absent; this is honest rollback, not an optimistic-commit loop.
 - **No automatic retry/blocking.** `Retry` does not suspend and wake on a tvar
-  change; it aborts the transaction. Build any retry loop yourself.
-- No `always` / `check` combinators from the original STM paper.
+  change; it aborts the transaction (and, inside `orElse`, selects the
+  fallback). Build any wait-and-retry loop yourself.
+- No `always` combinator from the original STM paper (`check`/`retry` are
+  provided).
 
 ## Installing with smlpkg
 
@@ -80,10 +99,10 @@ sml.pkg
 Makefile
 lib/github.com/sjqtentacles/sml-stm/
   stm.sig     STM signature
-  stm.sml     tvar + atomically + orElse + transfer
+  stm.sml     tvar + atomically + orElse + retry/check + transfer
   stm.mlb
 test/
-  test.sml    transfer, retry, and orElse tests
+  test.sml    transfer, retry, modify/swap, check/orElse, rollback tests
 ```
 
 ## License
