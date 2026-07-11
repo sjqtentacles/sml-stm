@@ -101,6 +101,27 @@ val () = Stm.invariant (fn n => n >= 0) acc1 (fn () =>
   fallback). Use `runOrRetry` or build any wait-and-retry loop yourself.
 - **`always`/`invariant` are commit-time only**, not continuous revalidation.
 
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+runs a transaction that increments a counter tvar and appends to a log tvar,
+then exercises `swap`, `stateTVar`, an `orElse`/`check`-driven retry fallback,
+and a commit-time `invariant` (output is byte-identical under MLton and
+Poly/ML):
+
+```
+Transaction 1: increment counter, append to log
+  counter = 1
+  log     = [incremented]
+
+swap counter to 100, old value was 1
+stateTVar: returned 100, counter now 99
+
+orElse: took the fallback branch
+
+invariant (counter >= 0) held; counter = 104
+```
+
 ## Installing with smlpkg
 
 ```sh
